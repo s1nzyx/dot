@@ -1,321 +1,216 @@
 // ==UserScript==
-// @name         Приватность вкладки и диагностика браузера
-// @namespace    local.tab-privacy
-// @version      1.2.0
-// @description  Диагностика браузера и буфера обмена.
-// @match        https://dot.tou.edu.kz/*
+// @name         Universal Copy Enabler
+// @namespace    https://example.com/
+// @version      2.0
+// @description  Restore text selection, copying, cutting and context menu
+// @match        *://*/*
+// @allFrames
 // @run-at       document-start
-// @sandbox      raw
 // @grant        none
 // ==/UserScript==
 
 (() => {
     'use strict';
 
-    // Оставляем изменения в пределах текущего документа.
-    const realFocus = document.hasFocus.bind(document);
-    function override(name, get) {
-        if (name in document) {
-            Object.defineProperty(document, name, { configurable: true, get });
+    const STYLE_ID = 'universal-copy-enabler';
+
+    const CSS = `
+        html, body, body *,
+        body *::before,
+        body *::after {
+            -webkit-user-select: text !important;
+            -moz-user-select: text !important;
+            -ms-user-select: text !important;
+            user-select: text !important;
+            -webkit-touch-callout: default !important;
         }
-    }
 
-    for (const name of ['hidden', 'webkitHidden']) override(name, () => false);
-    for (const name of ['visibilityState', 'webkitVisibilityState']) {
-        override(name, () => 'visible');
-    }
-    Object.defineProperty(document, 'hasFocus', {
-        configurable: true, writable: true, value: () => true
-    });
-
-    function listen(types, handler) {
-        for (const type of types) window.addEventListener(type, handler, true);
-    }
-
-    listen(['visibilitychange', 'webkitvisibilitychange'], event => {
-        if (event.target === document) event.stopImmediatePropagation();
-    });
-
-    // При уходе с вкладки браузер может отправить blur и активному полю.
-    // Обычные переходы между полями должны по-прежнему работать.
-    let suspendedField = null;
-    listen(['blur', 'focusout', 'focus', 'focusin'], event => {
-        if (event.target === window || event.target === document) {
-            event.stopImmediatePropagation();
-            return;
+        input, textarea, select,
+        [contenteditable="true"],
+        [contenteditable=""],
+        [role="textbox"] {
+            user-select: text !important;
+            -webkit-user-select: text !important;
         }
-        if (event.type === 'blur' || event.type === 'focusout') {
-            if (!realFocus() && !event.relatedTarget) {
-                suspendedField = event.target;
-                event.stopImmediatePropagation();
+    `;
+
+    // 1. Inject CSS
+    function injectCSS(root = document) {
+        try {
+            if (root.getElementById?.(STYLE_ID)) return;
+
+            const style = document.createElement('style');
+            style.id = STYLE_ID;
+            style.textContent = CSS;
+
+            const target = root.head || root.documentElement;
+
+            if (target) {
+                target.appendChild(style);
             }
-        } else if (suspendedField) {
-            if (event.target === suspendedField && !event.relatedTarget) {
-                event.stopImmediatePropagation();
+        } catch (_) {}
+    }
+
+    // 2. Restore inline CSS restrictions
+    function restoreElement(element) {
+        if (!(element instanceof Element)) return;
+
+        try {
+            element.style.setProperty(
+                'user-select', 'text', 'important'
+            );
+
+            element.style.setProperty(
+                '-webkit-user-select', 'text', 'important'
+            );
+
+            element.style.setProperty(
+                '-moz-user-select', 'text', 'important'
+            );
+
+            element.style.setProperty(
+                '-webkit-touch-callout', 'default', 'important'
+            );
+
+            if (element.oncopy) element.oncopy = null;
+            if (element.oncut) element.oncut = null;
+            if (element.oncontextmenu) element.oncontextmenu = null;
+            if (element.onselectstart) element.onselectstart = null;
+
+        } catch (_) {}
+    }
+
+    // 3. Restore existing elements
+    function restorePage() {
+        injectCSS();
+
+        document.querySelectorAll('*').forEach(element => {
+            restoreElement(element);
+
+            // Open Shadow DOM
+            if (element.shadowRoot) {
+                injectCSS(element.shadowRoot);
+
+                element.shadowRoot.querySelectorAll('*')
+                    .forEach(restoreElement);
             }
-            if (event.type === 'focusin') suspendedField = null;
-        }
-    });
-
-    // Сначала разрешаем настоящий вход через Fullscreen API сайта.
-    // После выхода сохраняем последний полноэкранный элемент до перезагрузки
-    // или удаления элемента. Клавиша Esc остаётся под управлением браузера.
-    const elementKeys = ['fullscreenElement', 'webkitFullscreenElement',
-        'webkitCurrentFullScreenElement', 'mozFullScreenElement'];
-    const nativeGetter = elementKeys
-        .map(key => Object.getOwnPropertyDescriptor(Document.prototype, key)?.get)
-        .find(Boolean);
-    if (!nativeGetter) return;
-
-    const readFullscreen = nativeGetter.bind(document);
-    let lastElement = readFullscreen();
-    let exitTime = null;
-    const resized = new Set();
-    function reportedElement() {
-        const current = readFullscreen();
-        if (current) lastElement = current;
-        if (lastElement && !lastElement.isConnected) lastElement = null;
-        return lastElement;
-    }
-
-    for (const name of elementKeys) override(name, reportedElement);
-    for (const name of ['fullscreen', 'webkitIsFullScreen', 'mozFullScreen']) {
-        override(name, () => !!reportedElement());
-    }
-    listen(['fullscreenchange', 'webkitfullscreenchange', 'mozfullscreenchange'], event => {
-        const current = readFullscreen();
-        if (current) {
-            lastElement = current;
-            exitTime = null;
-            resized.clear();
-        } else if (reportedElement()) {
-            exitTime = performance.now();
-            event.stopImmediatePropagation();
-        }
-    });
-
-    // В некоторых браузерах resize приходит раньше fullscreenchange.
-    // Скрываем только первое изменение при выходе для каждого источника.
-    for (const target of [window, window.visualViewport]) {
-        target?.addEventListener('resize', event => {
-            if (!event.isTrusted || event.target !== target || readFullscreen()) return;
-            if (exitTime !== null && performance.now() - exitTime >= 250) return;
-            if (reportedElement() && !resized.has(target)) {
-                resized.add(target);
-                event.stopImmediatePropagation();
-            }
-        }, true);
-    }
-
-    // Не отменяем стандартное действие Esc и не трогаем другие клавиши.
-    listen(['keydown', 'keyup'], event => {
-        if (event.key !== 'Escape') return;
-        const justExited = event.type === 'keyup' && exitTime !== null &&
-            performance.now() - exitTime < 500;
-        if (readFullscreen() || justExited) event.stopImmediatePropagation();
-    });
-})();
-
-
-// ==========================================
-// ДОПОЛНЕНИЕ 1. User-Agent
-// ==========================================
-
-(() => {
-    'use strict';
-
-    const info = {
-        userAgent: navigator.userAgent,
-        platform: navigator.platform,
-        language: navigator.language,
-        languages: navigator.languages,
-        vendor: navigator.vendor,
-        cookiesEnabled: navigator.cookieEnabled,
-        hardwareConcurrency: navigator.hardwareConcurrency
-    };
-
-    console.log('[Privacy] User-Agent:', info);
-})();
-
-
-// ==========================================
-// ДОПОЛНЕНИЕ 2. Client Hints
-// ==========================================
-
-(async () => {
-    'use strict';
-
-    if (!navigator.userAgentData) {
-        console.log('[Privacy] Client Hints недоступны');
-        return;
-    }
-
-    const ua = navigator.userAgentData;
-
-    console.log('[Privacy] Client Hints:', {
-        brands: ua.brands,
-        mobile: ua.mobile,
-        platform: ua.platform
-    });
-
-    try {
-        const extended = await ua.getHighEntropyValues([
-            'architecture',
-            'bitness',
-            'model',
-            'platformVersion',
-            'uaFullVersion'
-        ]);
-
-        console.log('[Privacy] Extended Client Hints:', extended);
-    } catch (error) {
-        console.warn('[Privacy] Client Hints error:', error);
-    }
-})();
-
-
-// ==========================================
-// ДОПОЛНЕНИЕ 3. Clipboard
-// ==========================================
-
-(() => {
-    'use strict';
-
-    const events = ['copy', 'cut', 'paste'];
-
-    for (const type of events) {
-        document.addEventListener(type, event => {
-            console.log(`[Privacy] Clipboard: ${type}`, {
-                trusted: event.isTrusted,
-                target: event.target,
-                timestamp: event.timeStamp
-            });
-        }, true);
-    }
-})();
-
-// ==========================================
-// ДОПОЛНЕНИЕ 4. Расширенная диагностика копирования
-// ==========================================
-
-(() => {
-    'use strict';
-
-    const PREFIX = '[Privacy][Copy Diagnostics]';
-
-    function inspectSelection() {
-        const selection = window.getSelection();
-        const text = selection?.toString() ?? '';
-
-        console.log(PREFIX, 'Selection:', {
-            text,
-            length: text.length,
-            isCollapsed: selection?.isCollapsed,
-            rangeCount: selection?.rangeCount
-        });
-    }
-
-    function inspectElement(element) {
-        if (!element) return null;
-
-        const css = getComputedStyle(element);
-
-        return {
-            tag: element.tagName,
-            id: element.id,
-            className: typeof element.className === 'string'
-                ? element.className
-                : '',
-            userSelect: css.userSelect,
-            webkitUserSelect: css.webkitUserSelect,
-            pointerEvents: css.pointerEvents,
-            contentEditable: element.isContentEditable,
-            disabled: element.disabled,
-            readOnly: element.readOnly
-        };
-    }
-
-    function inspectEnvironment() {
-        console.group(PREFIX, 'Environment');
-
-        console.log('Secure context:', window.isSecureContext);
-        console.log('Clipboard API:', !!navigator.clipboard);
-        console.log('Active element:', inspectElement(document.activeElement));
-        console.log('Selection:', window.getSelection()?.toString() ?? '');
-
-        console.log('Frame:', {
-            isTopFrame: window === window.top,
-            frameElement: window.frameElement
         });
 
-        console.log('Shadow DOM hosts:', {
-            activeRoot: document.activeElement?.getRootNode()?.host ?? null
-        });
+        if (document.body) {
+            restoreElement(document.body);
+        }
 
-        console.groupEnd();
+        if (document.documentElement) {
+            restoreElement(document.documentElement);
+        }
     }
 
-    for (const type of [
+    // 4. Allow native browser copy-related events
+    const allowedEvents = [
         'copy',
         'cut',
         'paste',
-        'selectstart',
-        'selectionchange',
-        'contextmenu'
-    ]) {
-        document.addEventListener(type, event => {
-            console.log(PREFIX, type, {
-                trusted: event.isTrusted,
-                defaultPrevented: event.defaultPrevented,
-                cancelable: event.cancelable,
-                target: inspectElement(event.target),
-                timestamp: event.timeStamp
-            });
+        'contextmenu',
+        'selectstart'
+    ];
 
-            queueMicrotask(() => {
-                console.log(PREFIX, `${type} after dispatch:`, {
-                    defaultPrevented: event.defaultPrevented
-                });
-            });
-        }, true);
-    }
-
-    document.addEventListener('selectionchange', inspectSelection);
-
-    document.addEventListener('focusin', event => {
-        console.log(PREFIX, 'Focus:', inspectElement(event.target));
-    }, true);
-
-    // Проверка Clipboard API без автоматической записи.
-    async function inspectClipboard() {
-        console.group(PREFIX, 'Clipboard API');
-
-        console.log('Available:', !!navigator.clipboard);
-
-        if (navigator.permissions?.query) {
-            try {
-                const permission = await navigator.permissions.query({
-                    name: 'clipboard-read'
-                });
-
-                console.log('Read permission:', permission.state);
-            } catch (error) {
-                console.log('Permission query unavailable:', error.message);
-            }
+    function eventGuard(event) {
+        // Do not cancel the browser's default action.
+        // Stop page-level handlers from cancelling the operation.
+        if (event.isTrusted || event.type === 'selectstart') {
+            event.stopImmediatePropagation();
         }
-
-        console.groupEnd();
     }
 
+    for (const eventName of allowedEvents) {
+        window.addEventListener(eventName, eventGuard, {
+            capture: true,
+            passive: true
+        });
+    }
+
+    // 5. Restore keyboard shortcuts
     window.addEventListener('keydown', event => {
-        if (event.ctrlKey && event.key.toLowerCase() === 'c') {
-            console.log(PREFIX, 'Ctrl+C detected');
-            inspectSelection();
+        if (!(event.ctrlKey || event.metaKey)) return;
+
+        const key = event.key.toLowerCase();
+
+        if (['c', 'x', 'v', 'a'].includes(key)) {
+            event.stopImmediatePropagation();
         }
-    }, true);
+    }, {
+        capture: true,
+        passive: true
+    });
 
-    inspectEnvironment();
-    inspectClipboard();
+    // 6. Monitor dynamically added elements
+    function observe(root) {
+        try {
+            const observer = new MutationObserver(records => {
+                for (const record of records) {
+                    for (const node of record.addedNodes) {
+                        if (node.nodeType !== Node.ELEMENT_NODE) continue;
 
-    console.log(PREFIX, 'Diagnostics initialized');
+                        restoreElement(node);
+
+                        if (node.shadowRoot) {
+                            injectCSS(node.shadowRoot);
+                            observe(node.shadowRoot);
+                        }
+
+                        node.querySelectorAll?.('*').forEach(element => {
+                            restoreElement(element);
+
+                            if (element.shadowRoot) {
+                                injectCSS(element.shadowRoot);
+                                observe(element.shadowRoot);
+                            }
+                        });
+                    }
+                }
+            });
+
+            observer.observe(root, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['style', 'class', 'oncopy',
+                    'oncut', 'oncontextmenu', 'onselectstart']
+            });
+
+        } catch (_) {}
+    }
+
+    // 7. Start as early as possible
+    injectCSS();
+
+    if (document.documentElement) {
+        observe(document.documentElement);
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        restorePage();
+
+        if (document.body) {
+            observe(document.body);
+        }
+    });
+
+    window.addEventListener('load', restorePage);
+
+    // 8. SPA navigation support
+    for (const method of ['pushState', 'replaceState']) {
+        const original = history[method];
+
+        history[method] = function (...args) {
+            const result = original.apply(this, args);
+            queueMicrotask(restorePage);
+            return result;
+        };
+    }
+
+    window.addEventListener('popstate', restorePage);
+
+    console.info('[Universal Copy Enabler] Initialized');
+
 })();
